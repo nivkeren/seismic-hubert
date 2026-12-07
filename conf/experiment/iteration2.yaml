@@ -1,0 +1,18 @@
+# @package _global_
+# HuBERT iteration 2: re-cluster an intermediate layer of an iteration-1 model
+# and pretrain a fresh model on those targets.
+#
+#   python src/train.py +experiment=iteration2 \
+#       clustering.teacher_checkpoint=outputs/<date>/<time>/checkpoints/last.ckpt
+
+model:
+  num_clusters: 500  # HuBERT-Base uses 500 units in iteration 2
+
+clustering:
+  source: "hidden"
+  teacher_checkpoint: ???
+  teacher_layer: 6
+  max_frames_per_sample: 50
+
+logging:
+  run_name: "seismic-hubert-iter2"

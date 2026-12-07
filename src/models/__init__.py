@@ -7,6 +7,10 @@ from .seismic_hubert import (
     SeismicFeatureEncoder,
     load_seismic_hubert,
 )
+from .hidden_unit_labels import (
+    HiddenUnitLabelGenerator,
+    load_teacher_from_checkpoint,
+)
 
 __all__ = [
     "SeismicHubertConfig",
@@ -14,4 +18,6 @@ __all__ = [
     "SeismicHubertForPreTraining",
     "SeismicFeatureEncoder",
     "load_seismic_hubert",
+    "HiddenUnitLabelGenerator",
+    "load_teacher_from_checkpoint",
 ]

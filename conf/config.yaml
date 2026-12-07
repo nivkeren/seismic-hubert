@@ -15,6 +15,8 @@ model:
   num_layers: 12
   num_heads: 12
   num_clusters: 100
+  pos_conv_kernel: 31  # conv positional embedding width in frames (odd)
+  pos_conv_groups: 16
 
 # Data loading
 data:
@@ -29,6 +31,13 @@ data:
 
 # K-means clustering for targets
 clustering:
+  # "features": iteration 1, cluster handcrafted features (settings below)
+  # "hidden":   iteration 2, cluster an intermediate layer of a trained model
+  source: "features"
+  teacher_checkpoint: null  # required when source == "hidden"
+  teacher_layer: 6          # HuBERT-Base uses layer 6 of 12
+  max_fit_samples: 10000
+  max_frames_per_sample: null  # subsample frames per waveform for K-means fit
   feature_mode: "spectrogram"  # spectrogram, stalta, frequency_bands, multi_channel, combined
   include_stalta: false
   include_frequency_bands: false
