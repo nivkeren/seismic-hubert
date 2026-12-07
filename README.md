@@ -113,6 +113,10 @@ conf/
 | `data.max_samples` | null | Limit samples (null = all) |
 | `model.num_clusters` | 100 | K-means vocabulary size |
 | `clustering.feature_mode` | `spectrogram` | `spectrogram`, `stalta`, `combined`, etc. |
+| `clustering.source` | `features` | `features` (iteration 1) or `hidden` (iteration 2) |
+| `clustering.teacher_checkpoint` | null | Iteration-1 checkpoint used when `source=hidden` |
+| `clustering.teacher_layer` | 6 | Teacher transformer layer to cluster |
+| `model.pos_conv_kernel` | 31 | Width (frames) of the conv positional embedding |
 | `masking.mask_length` | 5 | Fixed mask length (frames) |
 | `masking.schedule` | `constant` | `constant`, `linear`, `step`, `cosine` |
 | `masking.distance_adaptive` | false | Per-sample mask based on distance |
@@ -234,6 +238,25 @@ Seismic HuBERT adapts the original HuBERT architecture for seismic data:
 1. **Feature Encoder**: CNN layers that downsample the 100 Hz waveform
 2. **Transformer Encoder**: Standard transformer with masked self-attention
 3. **Pretraining**: Masked prediction of cluster assignments (similar to MLM)
+
+During pretraining the projected CNN frames at masked positions are replaced by a learned
+mask embedding before the transformer, so the model must infer them from context. A
+convolutional relative positional embedding (as in wav2vec2/HuBERT) is added before the
+transformer so it can tell frame order.
+
+### Two HuBERT iterations
+
+1. **Iteration 1**: targets are K-means clusters of handcrafted features (`clustering.source=features`).
+2. **Iteration 2**: targets are K-means clusters of an intermediate layer of the iteration-1 model,
+   and a fresh model is pretrained on them:
+
+```bash
+python src/train.py +experiment=iteration2 \
+    clustering.teacher_checkpoint=outputs/<date>/<time>/checkpoints/last.ckpt
+```
+
+The teacher's architecture is read from the checkpoint. Checkpoints saved before masking and
+positional embeddings were added are rejected as teachers.
 
 ### Adaptations from Audio HuBERT
 

@@ -31,7 +31,10 @@ from pytorch_lightning.loggers import WandbLogger, TensorBoardLogger, MLFlowLogg
 from torch.utils.data import DataLoader, random_split
 
 from data import STEADDataset, STEADCollator, ClusterLabelGenerator, align_labels_to_features
+from dataclasses import asdict
+
 from models.seismic_hubert import SeismicHubertConfig, SeismicHubertForPreTraining
+from models.hidden_unit_labels import HiddenUnitLabelGenerator, CONFIG_CHECKPOINT_KEY
 
 
 def compute_mask_indices(
@@ -152,7 +155,7 @@ class SeismicHubertLightning(pl.LightningModule):
     def __init__(
         self,
         config: SeismicHubertConfig,
-        label_generator: ClusterLabelGenerator,
+        label_generator: ClusterLabelGenerator | HiddenUnitLabelGenerator,
         learning_rate: float = 5e-5,
         weight_decay: float = 0.01,
         warmup_steps: int = 1000,
@@ -226,9 +229,11 @@ class SeismicHubertLightning(pl.LightningModule):
         waveforms = batch["input_values"]
         attention_mask = batch["attention_mask"]
         
-        with torch.no_grad():
-            features, _ = self.model.hubert.feature_encoder(waveforms, attention_mask)
-            seq_length = features.shape[1]
+        seq_length = int(
+            self.model.hubert.feature_encoder._get_output_length(
+                torch.tensor(waveforms.shape[-1])
+            )
+        )
         
         if self.distance_adaptive_mask and "source_distance_km" in batch:
             distances = batch["source_distance_km"]
@@ -250,8 +255,12 @@ class SeismicHubertLightning(pl.LightningModule):
             waveforms.device,
         )
         
-        labels = self.label_generator.get_labels(batch["input_values"].cpu())
-        labels = align_labels_to_features(labels, seq_length)
+        if isinstance(self.label_generator, HiddenUnitLabelGenerator):
+            # Iteration 2: frozen teacher runs on the same device, frame-aligned already
+            labels = self.label_generator.get_labels(waveforms, attention_mask)
+        else:
+            labels = self.label_generator.get_labels(waveforms.cpu())
+        labels = align_labels_to_features(labels.cpu(), seq_length)
         labels = labels.to(waveforms.device)
         
         outputs = self.model(
@@ -262,6 +271,10 @@ class SeismicHubertLightning(pl.LightningModule):
         )
         return outputs["loss"]
     
+    def on_save_checkpoint(self, checkpoint):
+        # Store the architecture so the checkpoint can serve as an iteration-2 teacher
+        checkpoint[CONFIG_CHECKPOINT_KEY] = asdict(self.config)
+
     def training_step(self, batch, batch_idx):
         loss = self._shared_step(batch, batch_idx)
         self.log("train_loss", loss, on_step=True, on_epoch=True, prog_bar=True)
@@ -336,41 +349,8 @@ def main(cfg: DictConfig) -> None:
     )
     data_module.setup()
     
-    # ===== K-means Clustering =====
-    print("\nInitializing K-means clustering...")
-    kmeans_path = output_dir / "kmeans.pkl"
-    
-    if kmeans_path.exists():
-        print(f"Loading existing K-means model from {kmeans_path}")
-        label_generator = ClusterLabelGenerator.load(kmeans_path)
-    else:
-        label_generator = ClusterLabelGenerator(
-            n_clusters=cfg.model.num_clusters,
-            feature_dim=cfg.clustering.feature_dim,
-            hop_length=cfg.clustering.hop_length,
-            sample_rate=100,
-            feature_mode=cfg.clustering.feature_mode,
-            include_stalta=cfg.clustering.include_stalta,
-            include_frequency_bands=cfg.clustering.include_frequency_bands,
-            include_multichannel=cfg.clustering.include_multichannel,
-        )
-        print(f"Feature mode: {cfg.clustering.feature_mode}")
-        
-        kmeans_loader = DataLoader(
-            data_module.train_dataset,
-            batch_size=cfg.training.batch_size,
-            shuffle=False,
-            num_workers=cfg.training.num_workers,
-            collate_fn=STEADCollator(),
-        )
-        label_generator.fit(kmeans_loader, max_samples=min(10000, len(data_module.train_dataset)))
-        label_generator.save(kmeans_path)
-        print(f"K-means saved to {kmeans_path}")
-    
-    # ===== Model =====
-    print("\nInitializing model...")
+    # ===== Model config =====
     num_channels = 1 if cfg.data.channel == "Z" else 3
-    
     model_config = SeismicHubertConfig(
         num_channels=num_channels,
         hidden_size=cfg.model.hidden_size,
@@ -379,7 +359,71 @@ def main(cfg: DictConfig) -> None:
         num_clusters=cfg.model.num_clusters,
         mask_prob=cfg.masking.mask_prob,
         mask_length=cfg.masking.mask_length,
+        pos_conv_kernel=cfg.model.get("pos_conv_kernel", 31),
+        pos_conv_groups=cfg.model.get("pos_conv_groups", 16),
     )
+
+    # ===== K-means Clustering (targets) =====
+    target_source = cfg.clustering.get("source", "features")
+    kmeans_path = output_dir / "kmeans.pkl"
+    kmeans_loader = DataLoader(
+        data_module.train_dataset,
+        batch_size=cfg.training.batch_size,
+        shuffle=False,
+        num_workers=cfg.training.num_workers,
+        collate_fn=STEADCollator(),
+    )
+    max_fit_samples = min(cfg.clustering.get("max_fit_samples", 10000), len(data_module.train_dataset))
+
+    if target_source == "hidden":
+        # HuBERT iteration 2: cluster intermediate-layer features of a trained model
+        print(f"\nIteration-2 targets: K-means on layer {cfg.clustering.teacher_layer} "
+              f"of {cfg.clustering.teacher_checkpoint}")
+        if kmeans_path.exists():
+            print(f"Loading existing hidden-unit K-means from {kmeans_path}")
+            label_generator = HiddenUnitLabelGenerator.load(kmeans_path)
+        else:
+            label_generator = HiddenUnitLabelGenerator.from_checkpoint(
+                resolve_path(cfg.clustering.teacher_checkpoint),
+                layer=cfg.clustering.teacher_layer,
+                n_clusters=cfg.model.num_clusters,
+                config=model_config,
+            )
+            fit_device = "cuda" if torch.cuda.is_available() else "cpu"
+            label_generator.fit(
+                kmeans_loader,
+                max_samples=max_fit_samples,
+                device=fit_device,
+                max_frames_per_sample=cfg.clustering.get("max_frames_per_sample", None),
+            )
+            label_generator.teacher.cpu()
+            label_generator.save(kmeans_path)
+            print(f"K-means saved to {kmeans_path}")
+    elif target_source == "features":
+        print("\nInitializing K-means clustering...")
+        if kmeans_path.exists():
+            print(f"Loading existing K-means model from {kmeans_path}")
+            label_generator = ClusterLabelGenerator.load(kmeans_path)
+        else:
+            label_generator = ClusterLabelGenerator(
+                n_clusters=cfg.model.num_clusters,
+                feature_dim=cfg.clustering.feature_dim,
+                hop_length=cfg.clustering.hop_length,
+                sample_rate=100,
+                feature_mode=cfg.clustering.feature_mode,
+                include_stalta=cfg.clustering.include_stalta,
+                include_frequency_bands=cfg.clustering.include_frequency_bands,
+                include_multichannel=cfg.clustering.include_multichannel,
+            )
+            print(f"Feature mode: {cfg.clustering.feature_mode}")
+            label_generator.fit(kmeans_loader, max_samples=max_fit_samples)
+            label_generator.save(kmeans_path)
+            print(f"K-means saved to {kmeans_path}")
+    else:
+        raise ValueError(f"clustering.source must be 'features' or 'hidden', got {target_source!r}")
+    
+    # ===== Model =====
+    print("\nInitializing model...")
     
     steps_per_epoch = len(data_module.train_dataset) // (
         cfg.training.batch_size * cfg.training.accumulate_grad_batches

@@ -49,6 +49,12 @@ class SeismicHubertConfig:
     num_clusters: int = 100  # K-means clusters for masked prediction
     mask_prob: float = 0.065  # ~6.5% of frames are mask start points
     mask_length: int = 5  # Consecutive frames to mask (~1.6 sec at 32x stride)
+
+    # Convolutional relative positional embedding (as in wav2vec2 / HuBERT).
+    # Audio HuBERT uses kernel 128 at 50 frames/s; our frames are ~0.32 s apart,
+    # so a 31-frame kernel spans ~10 s of context. Must be odd.
+    pos_conv_kernel: int = 31
+    pos_conv_groups: int = 16
     
     # Pretrained model (optional - not recommended for seismic)
     pretrained_model: str | None = None
@@ -58,7 +64,7 @@ class SeismicHubertConfig:
         """Approximate number of output frames for waveform_length input."""
         length = self.waveform_length
         for k, s in zip(self.conv_kernel, self.conv_stride):
-            length = (length - k) // s + 1
+            length = (length + 2 * (k // 2) - k) // s + 1
         return length
     
     def to_hubert_config(self) -> HubertConfig:
@@ -192,9 +198,44 @@ class SeismicFeatureEncoder(nn.Module):
     
     def _get_output_length(self, input_length: torch.Tensor) -> torch.Tensor:
         """Calculate output sequence length after convolutions."""
+        # Must match the Conv1d layers above, which use padding=kernel // 2
         for kernel, stride in zip(self.config.conv_kernel, self.config.conv_stride):
-            input_length = (input_length - kernel) // stride + 1
+            input_length = (input_length + 2 * (kernel // 2) - kernel) // stride + 1
         return input_length
+
+
+class PositionalConvEmbedding(nn.Module):
+    """
+    Convolutional relative positional embedding, as used by wav2vec2 / HuBERT.
+
+    A grouped, weight-normalised 1D convolution over the frame sequence whose
+    output is added to the frame features. Without it the transformer is
+    permutation-equivariant and cannot tell frame order.
+    """
+
+    def __init__(self, config: SeismicHubertConfig):
+        super().__init__()
+        if config.pos_conv_kernel % 2 != 1:
+            raise ValueError("pos_conv_kernel must be odd so the output length matches the input")
+        if config.hidden_size % config.pos_conv_groups != 0:
+            raise ValueError("hidden_size must be divisible by pos_conv_groups")
+        conv = nn.Conv1d(
+            config.hidden_size,
+            config.hidden_size,
+            kernel_size=config.pos_conv_kernel,
+            padding=config.pos_conv_kernel // 2,
+            groups=config.pos_conv_groups,
+        )
+        # Same init as HF wav2vec2/HuBERT, applied before weight norm
+        std = (4.0 / (config.pos_conv_kernel * config.hidden_size / config.pos_conv_groups)) ** 0.5
+        nn.init.normal_(conv.weight, mean=0.0, std=std)
+        nn.init.zeros_(conv.bias)
+        self.conv = nn.utils.parametrizations.weight_norm(conv, name="weight", dim=2)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # (batch, time, hidden) -> (batch, time, hidden)
+        x = self.conv(hidden_states.transpose(1, 2))
+        return F.gelu(x).transpose(1, 2)
 
 
 class SeismicHubert(nn.Module):
@@ -219,6 +260,13 @@ class SeismicHubert(nn.Module):
         )
         self.layer_norm = nn.LayerNorm(config.hidden_size)
         self.dropout = nn.Dropout(config.hidden_dropout)
+
+        # Learned embedding that replaces masked frames during pretraining
+        self.masked_spec_embed = nn.Parameter(torch.empty(config.hidden_size).uniform_())
+
+        # Positional information + norm before the transformer (HuBERT order)
+        self.pos_conv_embed = PositionalConvEmbedding(config)
+        self.encoder_layer_norm = nn.LayerNorm(config.hidden_size)
         
         # Transformer encoder
         encoder_layer = nn.TransformerEncoderLayer(
@@ -230,14 +278,17 @@ class SeismicHubert(nn.Module):
             batch_first=True,
         )
         self.encoder = nn.TransformerEncoder(
-            encoder_layer, num_layers=config.num_hidden_layers
+            encoder_layer, num_layers=config.num_hidden_layers,
+            enable_nested_tensor=False,
         )
         
         self._init_weights()
     
     def _init_weights(self):
         """Initialize weights."""
-        for module in self.modules():
+        for name, module in self.named_modules():
+            if name.startswith("pos_conv_embed"):
+                continue  # initialised in PositionalConvEmbedding
             if isinstance(module, nn.Linear):
                 nn.init.trunc_normal_(module.weight, std=0.02)
                 if module.bias is not None:
@@ -250,6 +301,8 @@ class SeismicHubert(nn.Module):
         input_values: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         output_hidden_states: bool = False,
+        mask_time_indices: Optional[torch.Tensor] = None,
+        num_layers: Optional[int] = None,
     ) -> dict[str, torch.Tensor]:
         """
         Forward pass through the model.
@@ -261,31 +314,64 @@ class SeismicHubert(nn.Module):
         attention_mask : torch.Tensor, optional
             Attention mask of shape (batch, samples)
         output_hidden_states : bool
-            Whether to return all hidden states
+            Whether to return all hidden states. ``hidden_states[0]`` is the
+            transformer input and ``hidden_states[i]`` the output of layer i.
+        mask_time_indices : torch.Tensor, optional
+            Boolean mask of shape (batch, frames). Masked frames are replaced by
+            a learned mask embedding before the transformer, so the model has
+            to infer them from context (HuBERT masked prediction).
+        num_layers : int, optional
+            Run only the first ``num_layers`` transformer layers (used to get
+            intermediate-layer features for iteration-2 clustering cheaply).
         
         Returns
         -------
         dict
-            Dictionary with 'last_hidden_state' and optionally 'hidden_states'
+            Dictionary with 'last_hidden_state', 'feature_mask' and
+            optionally 'hidden_states'
         """
         features, feature_mask = self.feature_encoder(input_values, attention_mask)
         
         features = self.feature_projection(features)
         features = self.layer_norm(features)
-        features = self.dropout(features)
+
+        if mask_time_indices is not None:
+            if mask_time_indices.shape != features.shape[:2]:
+                raise ValueError(
+                    f"mask_time_indices shape {tuple(mask_time_indices.shape)} does not "
+                    f"match frames {tuple(features.shape[:2])}"
+                )
+            features = torch.where(
+                mask_time_indices.unsqueeze(-1),
+                self.masked_spec_embed.to(features.dtype),
+                features,
+            )
+
+        features = features + self.pos_conv_embed(features)
+        features = self.encoder_layer_norm(features)
+        hidden_states = self.dropout(features)
         
         src_key_padding_mask = None
         if feature_mask is not None:
             src_key_padding_mask = ~feature_mask
         
-        hidden_states = self.encoder(
-            features, src_key_padding_mask=src_key_padding_mask
-        )
+        layers = self.encoder.layers
+        if num_layers is not None:
+            layers = layers[:num_layers]
+
+        all_hidden_states = [hidden_states] if output_hidden_states else None
+        for layer in layers:
+            hidden_states = layer(hidden_states, src_key_padding_mask=src_key_padding_mask)
+            if output_hidden_states:
+                all_hidden_states.append(hidden_states)
         
-        return {
+        outputs = {
             "last_hidden_state": hidden_states,
             "feature_mask": feature_mask,
         }
+        if output_hidden_states:
+            outputs["hidden_states"] = tuple(all_hidden_states)
+        return outputs
     
     def extract_features(
         self, input_values: torch.Tensor, attention_mask: Optional[torch.Tensor] = None
@@ -338,7 +424,9 @@ class SeismicHubertForPreTraining(nn.Module):
         dict
             Dictionary with 'loss', 'logits', and 'hidden_states'
         """
-        outputs = self.hubert(input_values, attention_mask)
+        outputs = self.hubert(
+            input_values, attention_mask, mask_time_indices=mask_time_indices
+        )
         hidden_states = outputs["last_hidden_state"]
         
         projected = F.gelu(self.proj(hidden_states))
@@ -346,8 +434,11 @@ class SeismicHubertForPreTraining(nn.Module):
         
         loss = None
         if labels is not None and mask_time_indices is not None:
-            masked_logits = logits[mask_time_indices]
-            masked_labels = labels[mask_time_indices]
+            loss_mask = mask_time_indices
+            if outputs["feature_mask"] is not None:
+                loss_mask = loss_mask & outputs["feature_mask"]  # skip padded frames
+            masked_logits = logits[loss_mask]
+            masked_labels = labels[loss_mask]
             loss = F.cross_entropy(masked_logits, masked_labels)
         
         return {
